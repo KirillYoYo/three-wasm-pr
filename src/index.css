@@ -49,3 +49,28 @@ body {
 .transfer-panel dt {
   color: #c084fc;
 }
+
+.transfer-panel label {
+  display: grid;
+  gap: 4px;
+  margin-top: 10px;
+}
+
+.nav {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 2;
+  display: flex;
+  gap: 8px;
+}
+
+.nav a {
+  color: #f3f4f6;
+  background: rgb(22 23 29 / 88%);
+  border: 1px solid #2e303a;
+  border-radius: 8px;
+  padding: 6px 10px;
+  text-decoration: none;
+  font: 14px/1.2 ui-monospace, Consolas, monospace;
+}

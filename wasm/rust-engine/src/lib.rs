@@ -1,4 +1,13 @@
+mod formules;
+mod pixels;
+mod water;
+mod water_config;
+
 use wasm_bindgen::prelude::*;
+
+pub use pixels::Pixels;
+pub use water::Water;
+pub use water_config::WaterConfig;
 
 #[wasm_bindgen]
 pub fn engine_ready() -> bool {
