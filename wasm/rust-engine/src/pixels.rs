@@ -6,7 +6,10 @@ use crate::water_config::WaterConfig;
 const STRIDE: usize = 4;
 /// Pixels in one wave section when this is a square: 1, 4, 9, 16, 64.
 /// Any other value is the section side in pixels, so 2 is a 2×2 block.
-const GROUP: usize = 4;
+const GROUP: usize = 1;
+/// Below this, the surface is flat enough that another step does not change the picture.
+const REST_HEIGHT: f32 = 2.0e-3;
+const REST_SPEED: f32 = 5.0e-3;
 /// The eight pixels that share a side or a corner, closest first by rows.
 const NEAREST: [(i32, i32); 8] = [
     (-1, -1),
@@ -47,7 +50,12 @@ pub struct Pixels {
     next_velocity_z: Vec<f32>,
     curvature: Vec<f32>,
     hits: Vec<f32>,
+    pending_hit: bool,
+    awake: bool,
     values: Vec<f32>,
+    /// Half-float height and speed for every screen pixel. This is the texture
+    /// uploaded each frame: two u16 values, height then speed.
+    display: Vec<u16>,
 }
 
 #[wasm_bindgen]
@@ -75,7 +83,10 @@ impl Pixels {
             next_velocity_z: vec![0.0; section_count],
             curvature: vec![0.0; section_count],
             hits: vec![0.0; section_count],
+            pending_hit: false,
+            awake: false,
             values: vec![0.0; count],
+            display: vec![0; (width as usize).saturating_mul(height as usize) * 2],
         };
         pixels.write_pixels();
         pixels
@@ -99,11 +110,24 @@ impl Pixels {
         self.values.len() as u32
     }
 
+    /// Byte offset of the half-float texture: height, then horizontal speed, per pixel.
+    pub fn display_ptr(&self) -> u32 {
+        self.display.as_ptr() as u32
+    }
+
+    /// Number of `u16` values in the half-float texture.
+    pub fn display_len(&self) -> u32 {
+        self.display.len() as u32
+    }
+
     /// Advances the shallow-water state by `delta` seconds and writes every pixel.
-    pub fn step(&mut self, delta: f32, config: &WaterConfig) {
+    /// `false` means the surface is at rest, so the page can stop asking for frames.
+    pub fn step(&mut self, delta: f32, config: &WaterConfig) -> bool {
         let dt = formules::step_delta(delta);
+        // The first frame after the loop was asleep reports a zero delta.
+        // Keep the loop alive so the next frame can move the water.
         if dt == 0.0 {
-            return;
+            return self.awake || self.pending_hit;
         }
         self.take_hits();
         let spacing = self.side as f32;
@@ -117,7 +141,8 @@ impl Pixels {
         for _ in 0..substeps {
             self.advance(config, spacing, sub_dt);
         }
-        self.write_motion();
+        self.awake = self.write_motion();
+        self.awake
     }
 
     /// `points` are pixel indices, `py * width + px`.
@@ -133,6 +158,7 @@ impl Pixels {
             let py = index / self.width;
             let section = (py / self.side) * self.sections_x + px / self.side;
             self.hits[section as usize] = force;
+            self.pending_hit = true;
         }
     }
 
@@ -146,6 +172,61 @@ impl Pixels {
     pub fn nearest_outside(&self, px: u32, py: u32, cx: f32, cy: f32, radius: f32) -> Vec<u32> {
         self.collect(px, py, Some((cx, cy, radius)))
     }
+}
+
+fn hypot2(x: f32, z: f32) -> f32 {
+    (x * x + z * z).sqrt()
+}
+
+/// IEEE-754 half float, round to nearest. Subnormals flush to zero.
+fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let mag = bits & 0x7fff_ffff;
+    if mag > 0x7f80_0000 {
+        return sign | 0x7e00;
+    }
+    if mag >= 0x4780_0000 {
+        return sign | 0x7c00;
+    }
+    if mag < 0x3880_0000 {
+        return sign;
+    }
+    let mant = mag & 0x7fffff;
+    let exp = ((mag >> 23) as i32) - 112;
+    let rounded = mant + 0x0000_1000;
+    let (exp, mant) = if rounded & 0x0080_0000 != 0 {
+        (exp + 1, 0)
+    } else {
+        (exp, rounded)
+    };
+    if exp >= 31 {
+        return sign | 0x7c00;
+    }
+    sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+}
+
+fn note_peak(peak_height: &mut f32, peak_speed: &mut f32, height: f32, speed: f32) {
+    let height = height.abs();
+    if height > *peak_height {
+        *peak_height = height;
+    }
+    if speed > *peak_speed {
+        *peak_speed = speed;
+    }
+}
+
+fn still_moving(peak_height: f32, peak_speed: f32) -> bool {
+    peak_height > REST_HEIGHT || peak_speed > REST_SPEED
+}
+
+fn store_pixel(values: &mut [f32], display: &mut [u16], index: usize, height: f32, speed: f32) {
+    let base = index * STRIDE;
+    values[base + 1] = height;
+    values[base + 3] = speed;
+    let slot = index * 2;
+    display[slot] = f32_to_f16(height);
+    display[slot + 1] = f32_to_f16(speed);
 }
 
 fn section_side() -> u32 {
@@ -163,6 +244,10 @@ fn section_side() -> u32 {
 
 impl Pixels {
     fn take_hits(&mut self) {
+        if !self.pending_hit {
+            return;
+        }
+        self.pending_hit = false;
         for (height, hit) in self.heights.iter_mut().zip(self.hits.iter_mut()) {
             if *hit != 0.0 {
                 *height += *hit;
@@ -229,6 +314,7 @@ impl Pixels {
         if nx == 0 || ny == 0 {
             return;
         }
+        let scale = -gravity / spacing.max(1.0) * dt;
         let heights = &self.heights;
         let velocity_x = &self.velocity_x;
         let velocity_z = &self.velocity_z;
@@ -238,9 +324,8 @@ impl Pixels {
             let row = y * nx;
             for x in 0..nx - 1 {
                 let index = row + x;
-                let accel =
-                    formules::gravity_flow(heights[index], heights[index + 1], gravity, spacing);
-                next_x[index] = formules::next_flow(velocity_x[index], accel, decay, dt);
+                let delta_h = heights[index + 1] - heights[index];
+                next_x[index] = (velocity_x[index] + delta_h * scale) * decay;
             }
             next_x[row + nx - 1] = 0.0;
         }
@@ -249,17 +334,13 @@ impl Pixels {
             let above = row + nx;
             for x in 0..nx {
                 let index = row + x;
-                let accel = formules::gravity_flow(
-                    heights[index],
-                    heights[above + x],
-                    gravity,
-                    spacing,
-                );
-                next_z[index] = formules::next_flow(velocity_z[index], accel, decay, dt);
+                let delta_h = heights[above + x] - heights[index];
+                next_z[index] = (velocity_z[index] + delta_h * scale) * decay;
             }
         }
+        let top = (ny - 1) * nx;
         for x in 0..nx {
-            next_z[(ny - 1) * nx + x] = 0.0;
+            next_z[top + x] = 0.0;
         }
     }
 
@@ -314,25 +395,47 @@ impl Pixels {
     fn transport(&mut self, depth: f32, spacing: f32, dt: f32) {
         let nx = self.sections_x as usize;
         let ny = self.sections_y as usize;
-        for y in 0..ny {
-            for x in 0..nx {
-                let index = y * nx + x;
-                let flow_left = if x > 0 {
-                    self.next_velocity_x[index - 1]
-                } else {
-                    0.0
-                };
-                let flow_down = if y > 0 {
-                    self.next_velocity_z[index - nx]
-                } else {
-                    0.0
-                };
-                self.next_height[index] = formules::next_height(
-                    self.heights[index],
-                    flow_left,
-                    self.next_velocity_x[index],
-                    flow_down,
-                    self.next_velocity_z[index],
+        if nx == 0 || ny == 0 {
+            return;
+        }
+        let heights = &self.heights;
+        let flow_x = &self.next_velocity_x;
+        let flow_z = &self.next_velocity_z;
+        let next = &mut self.next_height;
+        for x in 1..nx {
+            next[x] = formules::next_height(
+                heights[x],
+                flow_x[x - 1],
+                flow_x[x],
+                0.0,
+                flow_z[x],
+                depth,
+                spacing,
+                dt,
+            );
+        }
+        next[0] = formules::next_height(heights[0], 0.0, flow_x[0], 0.0, flow_z[0], depth, spacing, dt);
+        for y in 1..ny {
+            let row = y * nx;
+            let down = row - nx;
+            next[row] = formules::next_height(
+                heights[row],
+                0.0,
+                flow_x[row],
+                flow_z[down],
+                flow_z[row],
+                depth,
+                spacing,
+                dt,
+            );
+            for x in 1..nx {
+                let index = row + x;
+                next[index] = formules::next_height(
+                    heights[index],
+                    flow_x[index - 1],
+                    flow_x[index],
+                    flow_z[down + x],
+                    flow_z[index],
                     depth,
                     spacing,
                     dt,
@@ -357,16 +460,13 @@ impl Pixels {
         }
     }
 
-    fn write_motion(&mut self) {
+    fn write_motion(&mut self) -> bool {
         let nx = self.sections_x as usize;
         if self.side == 1 {
-            for index in 0..self.heights.len() {
-                let base = index * STRIDE;
-                self.values[base + 1] = self.heights[index];
-                self.values[base + 3] = self.speed_at(index, nx);
-            }
-            return;
+            return self.write_unit_motion(nx);
         }
+        let mut peak_height = 0.0f32;
+        let mut peak_speed = 0.0f32;
         let side = self.side;
         let width = self.width;
         let sections_x = self.sections_x;
@@ -379,17 +479,61 @@ impl Pixels {
                 let section = (sy * sections_x + sx) as usize;
                 let height = self.heights[section];
                 let speed = self.speed_at(section, nx);
+                note_peak(&mut peak_height, &mut peak_speed, height, speed);
                 let end = ((sx + 1) * side).min(width);
                 let mut base = row + px as usize * STRIDE;
                 let stop = row + end as usize * STRIDE;
+                let mut pixel = (py * width + px) as usize;
                 while base < stop {
                     self.values[base + 1] = height;
                     self.values[base + 3] = speed;
+                    let slot = pixel * 2;
+                    self.display[slot] = f32_to_f16(height);
+                    self.display[slot + 1] = f32_to_f16(speed);
                     base += STRIDE;
+                    pixel += 1;
                 }
                 px = end;
             }
         }
+        still_moving(peak_height, peak_speed)
+    }
+
+    fn write_unit_motion(&mut self, nx: usize) -> bool {
+        let ny = self.sections_y as usize;
+        if nx == 0 || ny == 0 {
+            return false;
+        }
+        let mut peak_height = 0.0f32;
+        let mut peak_speed = 0.0f32;
+        let heights = &self.heights;
+        let vx = &self.velocity_x;
+        let vz = &self.velocity_z;
+        let values = &mut self.values;
+        let display = &mut self.display;
+        for x in 0..nx {
+            let left = if x == 0 { 0.0 } else { vx[x - 1] };
+            let speed = hypot2(0.5 * (left + vx[x]), 0.5 * vz[x]);
+            note_peak(&mut peak_height, &mut peak_speed, heights[x], speed);
+            store_pixel(values, display, x, heights[x], speed);
+        }
+        for y in 1..ny {
+            let row = y * nx;
+            let down = row - nx;
+            let speed = hypot2(0.5 * vx[row], 0.5 * (vz[down] + vz[row]));
+            note_peak(&mut peak_height, &mut peak_speed, heights[row], speed);
+            store_pixel(values, display, row, heights[row], speed);
+            for x in 1..nx {
+                let index = row + x;
+                let speed = hypot2(
+                    0.5 * (vx[index - 1] + vx[index]),
+                    0.5 * (vz[down + x] + vz[index]),
+                );
+                note_peak(&mut peak_height, &mut peak_speed, heights[index], speed);
+                store_pixel(values, display, index, heights[index], speed);
+            }
+        }
+        still_moving(peak_height, peak_speed)
     }
 
     fn speed_at(&self, index: usize, nx: usize) -> f32 {

@@ -56,6 +56,22 @@ body {
   margin-top: 10px;
 }
 
+.transfer-panel button {
+  margin-top: 10px;
+  color: #f3f4f6;
+  background: transparent;
+  border: 1px solid #2e303a;
+  border-radius: 8px;
+  padding: 6px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.transfer-panel button[aria-pressed='true'] {
+  color: #d8fff8;
+  border-color: #5eead4;
+}
+
 .nav {
   position: fixed;
   top: 16px;
