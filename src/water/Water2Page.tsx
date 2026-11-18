@@ -18,9 +18,9 @@ type WasmPixels = {
     config: WaterConfig
 }
 
-const HIT_RADIUS = 60
-const HIT_FORCE = 14
-const HIT_EDGE = 8
+const HIT_RADIUS = 4
+const HIT_FORCE = 4
+const HIT_EDGE = 20
 
 function screenPixels(width: number, height: number, pixelRatio: number) {
     return {
@@ -88,7 +88,10 @@ function PixelField({
             glslVersion: GLSL3,
             vertexShader: pixelVertexShader,
             fragmentShader: pixelFragmentShader,
-            uniforms: {pixels: {value: nextTexture}},
+            uniforms: {
+                pixels: {value: nextTexture},
+                uTime: {value: 0},
+            },
             depthTest: false,
             depthWrite: false,
             toneMapped: false,
@@ -151,6 +154,11 @@ function PixelField({
         const currentTexture = texture.current
         if (!current || !currentTexture) return
         current.pixels.step(delta, current.config)
+
+        if (material) {
+            material.uniforms.uTime.value += delta
+        }
+
         currentTexture.needsUpdate = true
     })
 
@@ -184,7 +192,7 @@ export function Water2Page() {
                 <h2>water2</h2>
                 <p>
                     {width > 0
-                        ? `${width}×${height} пикселей, у каждого x, y, z и скорость по y.`
+                        ? `${width}×${height} пикселей. Высота и горизонтальная скорость по x и z.`
                         : 'Считаю пиксели экрана…'}
                 </p>
             </aside>

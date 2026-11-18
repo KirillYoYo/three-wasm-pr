@@ -6,7 +6,7 @@ use crate::water_config::WaterConfig;
 const STRIDE: usize = 4;
 /// Pixels in one wave section when this is a square: 1, 4, 9, 16, 64.
 /// Any other value is the section side in pixels, so 2 is a 2×2 block.
-const GROUP: usize = 1;
+const GROUP: usize = 4;
 /// The eight pixels that share a side or a corner, closest first by rows.
 const NEAREST: [(i32, i32); 8] = [
     (-1, -1),
@@ -19,21 +19,19 @@ const NEAREST: [(i32, i32); 8] = [
     (1, 1),
 ];
 
-#[derive(Clone, Copy)]
-struct Section {
-    height: f32,
-    velocity: f32,
-}
-
-/// One screen pixel is `x`, `y`, `z`, then velocity.
+/// One screen pixel is `x`, `y`, `z`, then horizontal speed.
 /// Four floats keep the buffer an RGBA float texture.
 /// Pixel `(px, py)` starts at `(py * width + px) * 4`.
 /// `py = 0` is the bottom row, matching `gl_FragCoord`.
 /// `x` and `z` are pixel centers measured from the middle of the screen.
-/// `y` is the height: up toward the camera, down away from it.
-/// Velocity is how fast `y` is changing. Positive moves up, negative moves down.
-/// Height and velocity belong to a section of `GROUP` pixels. Every pixel of a
+/// `y` is the surface height η: up toward the camera, down away from it.
+/// The fourth float is the horizontal speed, hypot(velocity_x, velocity_z).
+/// Height and flow belong to a section of `GROUP` pixels. Every pixel of a
 /// section shows the same pair. `step` does not reallocate, so `ptr()` stays valid.
+///
+/// `velocity_x` of a section is the flow through its +x face, toward larger x.
+/// `velocity_z` is the flow through its +z face, toward larger z.
+/// The face on the outer wall stays at zero, so the wave reflects and the volume stays in.
 #[wasm_bindgen]
 pub struct Pixels {
     width: u32,
@@ -41,12 +39,14 @@ pub struct Pixels {
     side: u32,
     sections_x: u32,
     sections_y: u32,
-    sections: Vec<Section>,
-    hits: Vec<f32>,
-    samples: Vec<f32>,
-    slopes: Vec<f32>,
+    heights: Vec<f32>,
+    velocity_x: Vec<f32>,
+    velocity_z: Vec<f32>,
     next_height: Vec<f32>,
-    next_velocity: Vec<f32>,
+    next_velocity_x: Vec<f32>,
+    next_velocity_z: Vec<f32>,
+    curvature: Vec<f32>,
+    hits: Vec<f32>,
     values: Vec<f32>,
 }
 
@@ -67,18 +67,14 @@ impl Pixels {
             side,
             sections_x,
             sections_y,
-            sections: vec![
-                Section {
-                    height: 0.0,
-                    velocity: 0.0,
-                };
-                section_count
-            ],
-            hits: vec![0.0; section_count],
-            samples: vec![0.0; section_count],
-            slopes: vec![0.0; section_count],
+            heights: vec![0.0; section_count],
+            velocity_x: vec![0.0; section_count],
+            velocity_z: vec![0.0; section_count],
             next_height: vec![0.0; section_count],
-            next_velocity: vec![0.0; section_count],
+            next_velocity_x: vec![0.0; section_count],
+            next_velocity_z: vec![0.0; section_count],
+            curvature: vec![0.0; section_count],
+            hits: vec![0.0; section_count],
             values: vec![0.0; count],
         };
         pixels.write_pixels();
@@ -98,193 +94,35 @@ impl Pixels {
         self.values.as_ptr() as u32
     }
 
-    /// Number of `f32` values: `x`, `y`, `z`, velocity for every screen pixel.
+    /// Number of `f32` values: `x`, `y`, `z`, horizontal speed for every screen pixel.
     pub fn len(&self) -> u32 {
         self.values.len() as u32
     }
 
-    /// Advances the wave by `delta` seconds and writes every pixel.
-    /// `config` supplies elasticity, inertia, damping, and dispersion.
+    /// Advances the shallow-water state by `delta` seconds and writes every pixel.
     pub fn step(&mut self, delta: f32, config: &WaterConfig) {
         let dt = formules::step_delta(delta);
         if dt == 0.0 {
             return;
         }
+        self.take_hits();
         let spacing = self.side as f32;
-        let substeps = formules::substep_count(spacing);
-        let sub_dt = dt / substeps as f32;
+        let (substeps, sub_dt) = formules::split_step(
+            spacing,
+            config.gravity,
+            config.depth,
+            config.surface_tension,
+            dt,
+        );
         for _ in 0..substeps {
             self.advance(config, spacing, sub_dt);
         }
         self.write_motion();
     }
 
-    fn advance(&mut self, config: &WaterConfig, spacing: f32, dt: f32) {
-        if self.side == 1 && config.dispersion == 0.0 {
-            self.advance_unit(config, dt);
-            return;
-        }
-        let count = self.sections.len();
-        for i in 0..count {
-            self.samples[i] = self.sections[i].height;
-        }
-        let sections_x = self.sections_x as i32;
-        let sections_y = self.sections_y as i32;
-        if config.dispersion == 0.0 {
-            for sy in 0..sections_y {
-                for sx in 0..sections_x {
-                    let index = (sy * sections_x + sx) as usize;
-                    let pull = pull_at(&self.samples, sections_x, sections_y, sx, sy, spacing);
-                    self.integrate(index, pull, 0.0, config, dt);
-                }
-            }
-        } else {
-            for sy in 0..sections_y {
-                for sx in 0..sections_x {
-                    let index = (sy * sections_x + sx) as usize;
-                    self.slopes[index] =
-                        pull_at(&self.samples, sections_x, sections_y, sx, sy, spacing);
-                }
-            }
-            for sy in 0..sections_y {
-                for sx in 0..sections_x {
-                    let index = (sy * sections_x + sx) as usize;
-                    let (neighbors, count) =
-                        neighbor_values(&self.slopes, sections_x, sections_y, sx, sy);
-                    let spread = formules::dispersion_pull(
-                        self.slopes[index],
-                        &neighbors[..count],
-                        spacing,
-                    );
-                    self.integrate(index, self.slopes[index], spread, config, dt);
-                }
-            }
-        }
-        self.commit();
-    }
-
-    /// One section is one pixel. Interior pixels skip the edge checks.
-    fn advance_unit(&mut self, config: &WaterConfig, dt: f32) {
-        let width = self.width as usize;
-        let height = self.height as usize;
-        let count = width * height;
-        for i in 0..count {
-            self.samples[i] = self.sections[i].height;
-        }
-        let gravity = config.gravity;
-        let elasticity = config.elasticity;
-        let inertia = config.inertia;
-        let damping = config.damping;
-        let sections_x = self.sections_x as i32;
-        let sections_y = self.sections_y as i32;
-        let Pixels {
-            samples,
-            sections,
-            hits,
-            next_height,
-            next_velocity,
-            ..
-        } = self;
-
-        if width >= 3 && height >= 3 {
-            for y in 1..height - 1 {
-                let row = y * width;
-                for x in 1..width - 1 {
-                    let index = row + x;
-                    let here = samples[index];
-                    let pull = formules::height_pull(
-                        here,
-                        &[
-                            samples[index - width - 1],
-                            samples[index - width],
-                            samples[index - width + 1],
-                            samples[index - 1],
-                            samples[index + 1],
-                            samples[index + width - 1],
-                            samples[index + width],
-                            samples[index + width + 1],
-                        ],
-                        1.0,
-                    );
-                    let (next_h, next_v) = unit_step(
-                        here,
-                        sections[index].velocity,
-                        pull,
-                        hits[index],
-                        gravity,
-                        elasticity,
-                        inertia,
-                        damping,
-                        dt,
-                    );
-                    next_height[index] = next_h;
-                    next_velocity[index] = next_v;
-                }
-            }
-            for x in 0..width {
-                unit_edge(
-                    samples, sections, hits, next_height, next_velocity, sections_x, sections_y,
-                    x as i32, 0, gravity, elasticity, inertia, damping, dt,
-                );
-                unit_edge(
-                    samples, sections, hits, next_height, next_velocity, sections_x, sections_y,
-                    x as i32, (height - 1) as i32, gravity, elasticity, inertia, damping, dt,
-                );
-            }
-            for y in 1..height - 1 {
-                unit_edge(
-                    samples, sections, hits, next_height, next_velocity, sections_x, sections_y,
-                    0, y as i32, gravity, elasticity, inertia, damping, dt,
-                );
-                unit_edge(
-                    samples, sections, hits, next_height, next_velocity, sections_x, sections_y,
-                    (width - 1) as i32, y as i32, gravity, elasticity, inertia, damping, dt,
-                );
-            }
-        } else {
-            for index in 0..count {
-                let sy = (index / width) as i32;
-                let sx = (index % width) as i32;
-                unit_edge(
-                    samples, sections, hits, next_height, next_velocity, sections_x, sections_y,
-                    sx, sy, gravity, elasticity, inertia, damping, dt,
-                );
-            }
-        }
-        self.commit();
-    }
-
-    fn commit(&mut self) {
-        for i in 0..self.sections.len() {
-            self.sections[i].height = self.next_height[i];
-            self.sections[i].velocity = self.next_velocity[i];
-            self.hits[i] = 0.0;
-        }
-    }
-
-    fn integrate(&mut self, index: usize, pull: f32, spread: f32, config: &WaterConfig, dt: f32) {
-        let accel = formules::acceleration(
-            self.sections[index].height,
-            pull,
-            spread,
-            config.gravity,
-            config.elasticity,
-            config.dispersion,
-            self.hits[index],
-        );
-        let velocity = formules::next_velocity(
-            self.sections[index].velocity,
-            accel,
-            config.inertia,
-            config.damping,
-            dt,
-        );
-        self.next_velocity[index] = velocity;
-        self.next_height[index] = formules::next_height(self.sections[index].height, velocity, dt);
-    }
-
     /// `points` are pixel indices, `py * width + px`.
     /// A section receives `force` once when any of its pixels is listed.
+    /// `force` is the surface displacement added to that section.
     pub fn click(&mut self, points: &[u32], force: f32) {
         let pixel_count = self.width.saturating_mul(self.height);
         for &index in points {
@@ -323,126 +161,186 @@ fn section_side() -> u32 {
     }
 }
 
-fn unit_step(
-    height: f32,
-    velocity: f32,
-    pull: f32,
-    hit: f32,
-    gravity: f32,
-    elasticity: f32,
-    inertia: f32,
-    damping: f32,
-    dt: f32,
-) -> (f32, f32) {
-    let accel = formules::acceleration(height, pull, 0.0, gravity, elasticity, 0.0, hit);
-    let velocity = formules::next_velocity(velocity, accel, inertia, damping, dt);
-    (formules::next_height(height, velocity, dt), velocity)
-}
-
-fn unit_edge(
-    samples: &[f32],
-    sections: &[Section],
-    hits: &[f32],
-    next_height: &mut [f32],
-    next_velocity: &mut [f32],
-    sections_x: i32,
-    sections_y: i32,
-    sx: i32,
-    sy: i32,
-    gravity: f32,
-    elasticity: f32,
-    inertia: f32,
-    damping: f32,
-    dt: f32,
-) {
-    let index = (sy * sections_x + sx) as usize;
-    let pull = pull_at(samples, sections_x, sections_y, sx, sy, 1.0);
-    let (height, velocity) = unit_step(
-        samples[index],
-        sections[index].velocity,
-        pull,
-        hits[index],
-        gravity,
-        elasticity,
-        inertia,
-        damping,
-        dt,
-    );
-    next_height[index] = height;
-    next_velocity[index] = velocity;
-}
-
-fn pull_at(
-    samples: &[f32],
-    sections_x: i32,
-    sections_y: i32,
-    sx: i32,
-    sy: i32,
-    spacing: f32,
-) -> f32 {
-    let (neighbors, count) = neighbor_values(samples, sections_x, sections_y, sx, sy);
-    let index = (sy * sections_x + sx) as usize;
-    formules::height_pull(samples[index], &neighbors[..count], spacing)
-}
-
-fn neighbor_values(
-    samples: &[f32],
-    sections_x: i32,
-    sections_y: i32,
-    sx: i32,
-    sy: i32,
-) -> ([f32; 8], usize) {
-    let mut neighbors = [0.0; 8];
-    if sx > 0 && sy > 0 && sx + 1 < sections_x && sy + 1 < sections_y {
-        let width = sections_x as usize;
-        let index = sy as usize * width + sx as usize;
-        neighbors = [
-            samples[index - width - 1],
-            samples[index - width],
-            samples[index - width + 1],
-            samples[index - 1],
-            samples[index + 1],
-            samples[index + width - 1],
-            samples[index + width],
-            samples[index + width + 1],
-        ];
-        return (neighbors, 8);
-    }
-    let count = gather(
-        sections_x as u32,
-        sections_y as u32,
-        (sy * sections_x + sx) as usize,
-        samples,
-        &mut neighbors,
-    );
-    (neighbors, count)
-}
-
-fn gather(
-    sections_x: u32,
-    sections_y: u32,
-    index: usize,
-    source: &[f32],
-    out: &mut [f32; 8],
-) -> usize {
-    let sx = (index as u32 % sections_x) as i32;
-    let sy = (index as u32 / sections_x) as i32;
-    let width = sections_x as i32;
-    let height = sections_y as i32;
-    let mut count = 0;
-    for (dx, dy) in NEAREST {
-        let x = sx + dx;
-        let y = sy + dy;
-        if x < 0 || y < 0 || x >= width || y >= height {
-            continue;
-        }
-        out[count] = source[(y as u32 * sections_x + x as u32) as usize];
-        count += 1;
-    }
-    count
-}
-
 impl Pixels {
+    fn take_hits(&mut self) {
+        for (height, hit) in self.heights.iter_mut().zip(self.hits.iter_mut()) {
+            if *hit != 0.0 {
+                *height += *hit;
+                *hit = 0.0;
+            }
+        }
+    }
+
+    fn advance(&mut self, config: &WaterConfig, spacing: f32, dt: f32) {
+        if config.surface_tension > 0.0 {
+            self.fill_curvature(spacing);
+        }
+        self.accelerate(config, spacing, dt);
+        self.transport(config.depth, spacing, dt);
+        std::mem::swap(&mut self.heights, &mut self.next_height);
+        std::mem::swap(&mut self.velocity_x, &mut self.next_velocity_x);
+        std::mem::swap(&mut self.velocity_z, &mut self.next_velocity_z);
+    }
+
+    fn fill_curvature(&mut self, spacing: f32) {
+        let nx = self.sections_x as usize;
+        let ny = self.sections_y as usize;
+        let scale = 1.0 / (spacing * spacing);
+        for y in 0..ny {
+            for x in 0..nx {
+                let index = y * nx + x;
+                let center = self.heights[index];
+                let left = if x > 0 {
+                    self.heights[index - 1]
+                } else {
+                    center
+                };
+                let right = if x + 1 < nx {
+                    self.heights[index + 1]
+                } else {
+                    center
+                };
+                let down = if y > 0 {
+                    self.heights[index - nx]
+                } else {
+                    center
+                };
+                let up = if y + 1 < ny {
+                    self.heights[index + nx]
+                } else {
+                    center
+                };
+                self.curvature[index] = (left + right + down + up - 4.0 * center) * scale;
+            }
+        }
+    }
+
+    /// New face velocities from the current surface. Walls stay at zero.
+    fn accelerate(&mut self, config: &WaterConfig, spacing: f32, dt: f32) {
+        let nx = self.sections_x as usize;
+        let ny = self.sections_y as usize;
+        let gravity = config.gravity.max(0.0);
+        let tension = config.surface_tension;
+        let decay = formules::flow_decay(config.damping, dt);
+        if tension > 0.0 {
+            self.accelerate_with_tension(gravity, tension, decay, spacing, dt);
+            return;
+        }
+        if nx == 0 || ny == 0 {
+            return;
+        }
+        let heights = &self.heights;
+        let velocity_x = &self.velocity_x;
+        let velocity_z = &self.velocity_z;
+        let next_x = &mut self.next_velocity_x;
+        let next_z = &mut self.next_velocity_z;
+        for y in 0..ny {
+            let row = y * nx;
+            for x in 0..nx - 1 {
+                let index = row + x;
+                let accel =
+                    formules::gravity_flow(heights[index], heights[index + 1], gravity, spacing);
+                next_x[index] = formules::next_flow(velocity_x[index], accel, decay, dt);
+            }
+            next_x[row + nx - 1] = 0.0;
+        }
+        for y in 0..ny - 1 {
+            let row = y * nx;
+            let above = row + nx;
+            for x in 0..nx {
+                let index = row + x;
+                let accel = formules::gravity_flow(
+                    heights[index],
+                    heights[above + x],
+                    gravity,
+                    spacing,
+                );
+                next_z[index] = formules::next_flow(velocity_z[index], accel, decay, dt);
+            }
+        }
+        for x in 0..nx {
+            next_z[(ny - 1) * nx + x] = 0.0;
+        }
+    }
+
+    fn accelerate_with_tension(
+        &mut self,
+        gravity: f32,
+        tension: f32,
+        decay: f32,
+        spacing: f32,
+        dt: f32,
+    ) {
+        let nx = self.sections_x as usize;
+        let ny = self.sections_y as usize;
+        for y in 0..ny {
+            for x in 0..nx {
+                let index = y * nx + x;
+                if x + 1 < nx {
+                    let accel = formules::flow_acceleration(
+                        self.heights[index],
+                        self.heights[index + 1],
+                        self.curvature[index],
+                        self.curvature[index + 1],
+                        gravity,
+                        tension,
+                        spacing,
+                    );
+                    self.next_velocity_x[index] =
+                        formules::next_flow(self.velocity_x[index], accel, decay, dt);
+                } else {
+                    self.next_velocity_x[index] = 0.0;
+                }
+                if y + 1 < ny {
+                    let accel = formules::flow_acceleration(
+                        self.heights[index],
+                        self.heights[index + nx],
+                        self.curvature[index],
+                        self.curvature[index + nx],
+                        gravity,
+                        tension,
+                        spacing,
+                    );
+                    self.next_velocity_z[index] =
+                        formules::next_flow(self.velocity_z[index], accel, decay, dt);
+                } else {
+                    self.next_velocity_z[index] = 0.0;
+                }
+            }
+        }
+    }
+
+    /// New heights from the face velocities just computed. One flux serves both neighbors.
+    fn transport(&mut self, depth: f32, spacing: f32, dt: f32) {
+        let nx = self.sections_x as usize;
+        let ny = self.sections_y as usize;
+        for y in 0..ny {
+            for x in 0..nx {
+                let index = y * nx + x;
+                let flow_left = if x > 0 {
+                    self.next_velocity_x[index - 1]
+                } else {
+                    0.0
+                };
+                let flow_down = if y > 0 {
+                    self.next_velocity_z[index - nx]
+                } else {
+                    0.0
+                };
+                self.next_height[index] = formules::next_height(
+                    self.heights[index],
+                    flow_left,
+                    self.next_velocity_x[index],
+                    flow_down,
+                    self.next_velocity_z[index],
+                    depth,
+                    spacing,
+                    dt,
+                );
+            }
+        }
+    }
+
     fn write_pixels(&mut self) {
         let origin_x = self.width as f32 * 0.5;
         let origin_z = self.height as f32 * 0.5;
@@ -460,11 +358,12 @@ impl Pixels {
     }
 
     fn write_motion(&mut self) {
+        let nx = self.sections_x as usize;
         if self.side == 1 {
-            for (index, section) in self.sections.iter().enumerate() {
+            for index in 0..self.heights.len() {
                 let base = index * STRIDE;
-                self.values[base + 1] = section.height;
-                self.values[base + 3] = section.velocity;
+                self.values[base + 1] = self.heights[index];
+                self.values[base + 3] = self.speed_at(index, nx);
             }
             return;
         }
@@ -478,19 +377,36 @@ impl Pixels {
             while px < width {
                 let sx = px / side;
                 let section = (sy * sections_x + sx) as usize;
-                let height = self.sections[section].height;
-                let velocity = self.sections[section].velocity;
+                let height = self.heights[section];
+                let speed = self.speed_at(section, nx);
                 let end = ((sx + 1) * side).min(width);
                 let mut base = row + px as usize * STRIDE;
                 let stop = row + end as usize * STRIDE;
                 while base < stop {
                     self.values[base + 1] = height;
-                    self.values[base + 3] = velocity;
+                    self.values[base + 3] = speed;
                     base += STRIDE;
                 }
                 px = end;
             }
         }
+    }
+
+    fn speed_at(&self, index: usize, nx: usize) -> f32 {
+        let x = index % nx;
+        let flow_left = if x > 0 {
+            self.velocity_x[index - 1]
+        } else {
+            0.0
+        };
+        let flow_down = if index >= nx {
+            self.velocity_z[index - nx]
+        } else {
+            0.0
+        };
+        let vx = 0.5 * (flow_left + self.velocity_x[index]);
+        let vz = 0.5 * (flow_down + self.velocity_z[index]);
+        (vx * vx + vz * vz).sqrt()
     }
 
     fn collect(&self, px: u32, py: u32, outside: Option<(f32, f32, f32)>) -> Vec<u32> {
@@ -532,6 +448,10 @@ mod tests {
     fn height_at(pixels: &Pixels, px: u32, py: u32) -> f32 {
         let index = (py * pixels.width + px) as usize * STRIDE;
         pixels.values[index + 1]
+    }
+
+    fn total(pixels: &Pixels) -> f32 {
+        pixels.heights.iter().sum()
     }
 
     #[test]
@@ -604,12 +524,13 @@ mod tests {
             points.push(many.width());
         }
         many.click(&points, 1.0);
+        many.click(&[0], 1.0);
         many.step(dt, &config());
 
-        assert!(height_at(&once, 0, 0) > 0.0);
+        assert!(once.heights.iter().any(|height| *height > 0.0));
         assert_eq!(height_at(&once, side - 1, side - 1), height_at(&once, 0, 0));
-        assert!(height_at(&once, side, 0) < height_at(&once, 0, 0));
-        assert!((height_at(&once, 0, 0) - height_at(&many, 0, 0)).abs() < 1.0e-5);
+        assert!((total(&once) - 1.0).abs() < 1.0e-3);
+        assert!((total(&once) - total(&many)).abs() < 1.0e-3);
     }
 
     #[test]
@@ -618,30 +539,133 @@ mod tests {
         let mut pixels = Pixels::new(side + 2, side.max(1));
         pixels.click(&[side], 1.0);
         pixels.step(1.0 / 60.0, &config());
-        assert!(height_at(&pixels, 0, 0).abs() < height_at(&pixels, side, 0));
-        assert!(height_at(&pixels, side, 0) > 0.0);
+        assert!((total(&pixels) - 1.0).abs() < 1.0e-3);
+        assert!(pixels.heights.iter().any(|height| *height > 0.0));
         if side > 1 {
             assert_eq!(height_at(&pixels, side + 1, 0), height_at(&pixels, side, 0));
         }
     }
 
     #[test]
-    fn neighbor_rises_on_the_next_step() {
+    fn neighbor_receives_the_flow() {
         let side = section_side();
         let mut pixels = Pixels::new(side * 2, side * 2);
-        let dt = 1.0 / 60.0;
         pixels.click(&[0], 1.0);
-        pixels.step(dt, &config());
-        let hit = height_at(&pixels, 0, 0);
-        pixels.step(dt, &config());
+        pixels.step(1.0 / 60.0, &config());
         assert!(height_at(&pixels, side, 0) > 0.0);
-        assert!(hit > 0.0);
+        assert!((total(&pixels) - 1.0).abs() < 1.0e-3);
+    }
+
+    #[test]
+    fn slope_accelerates_toward_the_low_side() {
+        let mut pixels = Pixels::new(3, 3);
+        pixels.heights[0] = 1.0;
+        pixels.advance(&config(), pixels.side as f32, 1.0 / 120.0);
+        assert!(pixels.velocity_x[0] > 0.0);
+        assert_eq!(pixels.velocity_x[2], 0.0);
+        assert_eq!(pixels.velocity_z[6], 0.0);
+    }
+
+    #[test]
+    fn damping_does_not_change_the_volume() {
+        let mut pixels = Pixels::new(8, 8);
+        let mut config = config();
+        config.damping = 2.0;
+        pixels.heights[8 * 3 + 3] = 1.0;
+        let before = total(&pixels);
+        for _ in 0..30 {
+            pixels.step(1.0 / 60.0, &config);
+        }
+        assert!((total(&pixels) - before).abs() < 1.0e-3);
+    }
+
+    #[test]
+    fn closed_pool_keeps_a_flat_lift() {
+        let mut pixels = Pixels::new(section_side(), section_side());
+        pixels.click(&[0], 1.0);
+        pixels.step(1.0 / 60.0, &config());
+        assert!((height_at(&pixels, 0, 0) - 1.0).abs() < 1.0e-4);
+        assert_eq!(pixels.velocity_x[0], 0.0);
+        assert_eq!(pixels.velocity_z[0], 0.0);
+        pixels.step(1.0 / 60.0, &config());
+        assert!((total(&pixels) - 1.0).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn tilted_pool_settles_flat_without_losing_water() {
+        let mut pixels = Pixels::new(8, 8);
+        let mut config = config();
+        config.damping = 3.0;
+        for y in 0..8 {
+            for x in 0..8 {
+                pixels.heights[y * 8 + x] = x as f32;
+            }
+        }
+        let before = total(&pixels);
+        for _ in 0..240 {
+            pixels.step(1.0 / 60.0, &config);
+        }
+        assert!((total(&pixels) - before).abs() < 1.0e-2);
+        let average = before / 64.0;
+        for height in &pixels.heights {
+            assert!((height - average).abs() < 0.15);
+        }
+    }
+
+    #[test]
+    fn wave_reflects_off_the_wall() {
+        let mut pixels = Pixels::new(40, 1);
+        let mut config = config();
+        config.damping = 0.0;
+        pixels.heights[2] = 1.0;
+        let mut far = 0.0_f32;
+        for _ in 0..40 {
+            pixels.step(1.0 / 60.0, &config);
+            far = far.max(pixels.heights[30]);
+        }
+        assert!(far > 0.05, "the wave never reached the far side, height {far}");
+        let mut returned = false;
+        for _ in 0..80 {
+            pixels.step(1.0 / 60.0, &config);
+            if pixels.heights[4] > 0.05 {
+                returned = true;
+                break;
+            }
+        }
+        assert!(returned, "the wave did not come back from the wall");
+        assert!((total(&pixels) - 1.0).abs() < 1.0e-2);
+    }
+
+    #[test]
+    fn two_hits_superpose() {
+        let mut both = Pixels::new(16, 16);
+        let mut left = Pixels::new(16, 16);
+        let mut right = Pixels::new(16, 16);
+        let config = config();
+        both.click(&[6 * 16 + 4], 0.5);
+        both.click(&[6 * 16 + 11], 0.8);
+        left.click(&[6 * 16 + 4], 0.5);
+        right.click(&[6 * 16 + 11], 0.8);
+        for _ in 0..20 {
+            both.step(1.0 / 60.0, &config);
+            left.step(1.0 / 60.0, &config);
+            right.step(1.0 / 60.0, &config);
+        }
+        for i in 0..both.heights.len() {
+            let sum = left.heights[i] + right.heights[i];
+            assert!(
+                (both.heights[i] - sum).abs() < 1.0e-3,
+                "cell {i} both {} sum {sum}",
+                both.heights[i]
+            );
+        }
     }
 
     #[test]
     fn fine_grid_does_not_explode() {
         let mut pixels = Pixels::new(24, 24);
-        let config = config();
+        let mut config = config();
+        config.surface_tension = 25.0;
         pixels.click(&[12 * 24 + 12], 1.0);
         for _ in 0..90 {
             pixels.step(1.0 / 60.0, &config);
@@ -651,28 +675,6 @@ mod tests {
             assert!(value.is_finite());
             assert!(value.abs() < 80.0);
         }
-    }
-
-    #[test]
-    fn flat_section_falls_toward_zero() {
-        let mut pixels = Pixels::new(section_side(), section_side());
-        pixels.sections[0].height = 1.0;
-        pixels.step(1.0 / 60.0, &config());
-        let height = pixels.sections[0].height;
-        assert!(height < 1.0);
-        assert!(height > 0.0);
-    }
-
-    #[test]
-    fn lone_section_keeps_going_without_a_bounce() {
-        let mut pixels = Pixels::new(section_side(), section_side());
-        let dt = 1.0 / 60.0;
-        pixels.click(&[0], 1.0);
-        pixels.step(dt, &config());
-        let speed = pixels.values[3];
-        assert!(speed > 0.0);
-        pixels.step(dt, &config());
-        assert!(pixels.values[3] < speed);
-        assert!(height_at(&pixels, 0, 0) > 0.0);
+        assert!((total(&pixels) - 1.0).abs() < 1.0e-2);
     }
 }
