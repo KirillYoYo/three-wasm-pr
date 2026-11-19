@@ -150,8 +150,8 @@ function PixelField({
         const current = field.current
         const currentTexture = texture.current
         if (!current || !currentTexture) return
-        current.pixels.step(delta, current.config)
-        currentTexture.needsUpdate = true
+        const moving = current.pixels.step(delta, current.config)
+        if (moving) currentTexture.needsUpdate = true
     })
 
     if (!material) return null
@@ -174,6 +174,7 @@ export function Water2Page() {
     return (
         <>
             <Canvas
+                dpr={1}
                 orthographic
                 camera={{position: [0, 0, 1], near: 0.1, far: 2}}
                 gl={{antialias: false}}

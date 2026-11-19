@@ -1,5 +1,43 @@
 use wasm_bindgen::prelude::*;
 
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = performance)]
+    fn now() -> f64;
+
+    #[wasm_bindgen(js_namespace = console)]
+    fn log(s: &str);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn timing_now() -> f64 { now() }
+#[cfg(not(target_arch = "wasm32"))]
+fn timing_now() -> f64 { 0.0 }
+
+fn report_step_timing(advance_ms: f64, write_ms: f64) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        static mut FRAMES: u32 = 0;
+        static mut ADVANCE: f64 = 0.0;
+        static mut WRITE: f64 = 0.0;
+        unsafe {
+            FRAMES += 1;
+            ADVANCE += advance_ms;
+            WRITE += write_ms;
+            if FRAMES == 60 {
+                log(&format!("advance {:.2} ms, write {:.2} ms", ADVANCE / 60.0, WRITE / 60.0));
+                FRAMES = 0;
+                ADVANCE = 0.0;
+                WRITE = 0.0;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    { let _ = (advance_ms, write_ms); }
+}
+
+
 use crate::formules;
 use crate::water_config::WaterConfig;
 
@@ -7,6 +45,10 @@ const STRIDE: usize = 4;
 /// Pixels in one wave section when this is a square: 1, 4, 9, 16, 64.
 /// Any other value is the section side in pixels, so 2 is a 2×2 block.
 const GROUP: usize = 1;
+/// Side of a block that sleeps and wakes together. 32 sections.
+const CHUNK: usize = 32;
+/// Motion below this is treated as rest, so the block can sleep.
+const REST: f32 = 1.0e-3;
 /// The eight pixels that share a side or a corner, closest first by rows.
 const NEAREST: [(i32, i32); 8] = [
     (-1, -1),
@@ -41,6 +83,13 @@ pub struct Pixels {
     side: u32,
     sections_x: u32,
     sections_y: u32,
+    chunks_x: u32,
+    chunks_y: u32,
+    /// Chunks that still have motion. Empty means the whole grid is at rest.
+    awake: Vec<u32>,
+    chunk_on: Vec<u8>,
+    chunk_live: Vec<u8>,
+    dirty: Vec<u32>,
     sections: Vec<Section>,
     hits: Vec<f32>,
     samples: Vec<f32>,
@@ -59,6 +108,9 @@ impl Pixels {
         let side = section_side();
         let sections_x = (width + side - 1) / side;
         let sections_y = (height + side - 1) / side;
+        let chunks_x = (sections_x + CHUNK as u32 - 1) / CHUNK as u32;
+        let chunks_y = (sections_y + CHUNK as u32 - 1) / CHUNK as u32;
+        let chunk_count = chunks_x as usize * chunks_y as usize;
         let section_count = sections_x as usize * sections_y as usize;
         let count = (width as usize).saturating_mul(height as usize) * STRIDE;
         let mut pixels = Pixels {
@@ -67,6 +119,12 @@ impl Pixels {
             side,
             sections_x,
             sections_y,
+            chunks_x,
+            chunks_y,
+            awake: Vec::new(),
+            chunk_on: vec![0; chunk_count],
+            chunk_live: vec![0; chunk_count],
+            dirty: Vec::new(),
             sections: vec![
                 Section {
                     height: 0.0,
@@ -93,6 +151,11 @@ impl Pixels {
         self.height
     }
 
+    /// Chunks that still have motion.
+    pub fn awake_count(&self) -> u32 {
+        self.awake.len() as u32
+    }
+
     /// Byte offset of the pixel buffer inside Wasm memory.
     pub fn ptr(&self) -> u32 {
         self.values.as_ptr() as u32
@@ -103,20 +166,53 @@ impl Pixels {
         self.values.len() as u32
     }
 
-    /// Advances the wave by `delta` seconds and writes every pixel.
+    /// Advances the wave by `delta` seconds and writes every pixel that moved.
+    /// `false` means the grid is at rest, so the page can skip the texture upload.
     /// `config` supplies elasticity, inertia, damping, and dispersion.
-    pub fn step(&mut self, delta: f32, config: &WaterConfig) {
+    pub fn step(&mut self, delta: f32, config: &WaterConfig) -> bool {
         let dt = formules::step_delta(delta);
-        if dt == 0.0 {
-            return;
+        if dt == 0.0 || self.awake.is_empty() {
+            return false;
         }
+        // The chunk path stays in its own function. A call to it from the
+        // full-screen loop stops that loop from being vectorized.
+        if self.side == 1 && config.dispersion == 0.0 && self.sparse() {
+            self.step_sparse(dt, config);
+        } else {
+            self.step_full(dt, config);
+        }
+        true
+    }
+
+    #[inline(never)]
+    fn step_sparse(&mut self, dt: f32, config: &WaterConfig) {
+        let substeps = formules::substep_count(self.side as f32);
+        let sub_dt = dt / substeps as f32;
+        let advance_started = timing_now();
+        for _ in 0..substeps {
+            self.advance_chunks(config, sub_dt);
+        }
+        let advance_ms = timing_now() - advance_started;
+        let write_started = timing_now();
+        self.write_dirty();
+        report_step_timing(advance_ms, timing_now() - write_started);
+    }
+
+    #[inline(never)]
+    fn step_full(&mut self, dt: f32, config: &WaterConfig) {
         let spacing = self.side as f32;
         let substeps = formules::substep_count(spacing);
         let sub_dt = dt / substeps as f32;
+        let advance_started = timing_now();
         for _ in 0..substeps {
             self.advance(config, spacing, sub_dt);
+            self.mark_live();
         }
+        let advance_ms = timing_now() - advance_started;
+        let write_started = timing_now();
+        self.dirty.clear();
         self.write_motion();
+        report_step_timing(advance_ms, timing_now() - write_started);
     }
 
     fn advance(&mut self, config: &WaterConfig, spacing: f32, dt: f32) {
@@ -164,6 +260,7 @@ impl Pixels {
     }
 
     /// One section is one pixel. Interior pixels skip the edge checks.
+    #[inline(never)]
     fn advance_unit(&mut self, config: &WaterConfig, dt: f32) {
         let width = self.width as usize;
         let height = self.height as usize;
@@ -262,6 +359,33 @@ impl Pixels {
         }
     }
 
+    /// A resting chunk only changes when a neighbor moves, so the full-screen
+    /// pass looks at awake chunks and the ring around them.
+    #[inline(never)]
+    fn mark_live(&mut self) {
+        let work = self.collect_work();
+        self.chunk_live.fill(0);
+        let sections_x = self.sections_x as usize;
+        for id in work {
+            let (x0, y0, x1, y1) = self.chunk_bounds(id as usize);
+            let mut live = false;
+            'rows: for y in y0..y1 {
+                let row = y * sections_x;
+                for x in x0..x1 {
+                    let section = self.sections[row + x];
+                    if section.height.abs() > REST || section.velocity.abs() > REST {
+                        live = true;
+                        break 'rows;
+                    }
+                }
+            }
+            if live {
+                self.chunk_live[id as usize] = 1;
+            }
+        }
+        self.rebuild_awake();
+    }
+
     fn integrate(&mut self, index: usize, pull: f32, spread: f32, config: &WaterConfig, dt: f32) {
         let accel = formules::acceleration(
             self.sections[index].height,
@@ -295,6 +419,220 @@ impl Pixels {
             let py = index / self.width;
             let section = (py / self.side) * self.sections_x + px / self.side;
             self.hits[section as usize] = force;
+            self.wake_section(section as usize);
+        }
+    }
+
+    fn chunk_count(&self) -> usize {
+        self.chunks_x as usize * self.chunks_y as usize
+    }
+
+    /// The chunk loop does less work only while a few blocks are awake.
+    /// Past that it costs more than one full scan, so the frame switches over.
+    fn sparse(&self) -> bool {
+        self.awake.len() * 16 < self.chunk_count()
+    }
+
+    fn chunk_of(&self, section: usize) -> usize {
+        let sections_x = self.sections_x as usize;
+        let x = section % sections_x;
+        let y = section / sections_x;
+        (y / CHUNK) * self.chunks_x as usize + (x / CHUNK)
+    }
+
+    fn chunk_bounds(&self, chunk: usize) -> (usize, usize, usize, usize) {
+        let chunks_x = self.chunks_x as usize;
+        let cx = chunk % chunks_x;
+        let cy = chunk / chunks_x;
+        let x0 = cx * CHUNK;
+        let y0 = cy * CHUNK;
+        let x1 = (x0 + CHUNK).min(self.sections_x as usize);
+        let y1 = (y0 + CHUNK).min(self.sections_y as usize);
+        (x0, y0, x1, y1)
+    }
+
+    fn wake_chunk(&mut self, chunk: u32) {
+        let index = chunk as usize;
+        if self.chunk_on[index] == 1 {
+            return;
+        }
+        self.chunk_on[index] = 1;
+        self.awake.push(chunk);
+    }
+
+    fn wake_section(&mut self, section: usize) {
+        if section >= self.sections.len() {
+            return;
+        }
+        self.wake_chunk(self.chunk_of(section) as u32);
+    }
+
+    fn rebuild_awake(&mut self) {
+        for id in self.awake.drain(..) {
+            self.chunk_on[id as usize] = 0;
+        }
+        let count = self.chunk_live.len();
+        for id in 0..count {
+            if self.chunk_live[id] == 1 {
+                self.wake_chunk(id as u32);
+            }
+        }
+    }
+
+    fn collect_work(&self) -> Vec<u32> {
+        let chunks_x = self.chunks_x as i32;
+        let chunks_y = self.chunks_y as i32;
+        let mut seen = vec![0u8; self.chunk_count()];
+        let mut work = Vec::new();
+        for &id in &self.awake {
+            let cx = (id as i32) % chunks_x;
+            let cy = (id as i32) / chunks_x;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let nx = cx + dx;
+                    let ny = cy + dy;
+                    if nx < 0 || ny < 0 || nx >= chunks_x || ny >= chunks_y {
+                        continue;
+                    }
+                    let next = (ny * chunks_x + nx) as usize;
+                    if seen[next] == 1 {
+                        continue;
+                    }
+                    seen[next] = 1;
+                    work.push(next as u32);
+                }
+            }
+        }
+        work
+    }
+
+    #[inline(never)]
+    fn advance_chunks(&mut self, config: &WaterConfig, dt: f32) {
+        let work = self.collect_work();
+        for &id in &work {
+            if !self.dirty.contains(&id) {
+                self.dirty.push(id);
+            }
+        }
+        let sections_x = self.sections_x as usize;
+        let sections_y = self.sections_y as usize;
+        for &id in &work {
+            let (x0, y0, x1, y1) = self.chunk_bounds(id as usize);
+            let bx0 = x0.saturating_sub(1);
+            let by0 = y0.saturating_sub(1);
+            let bx1 = (x1 + 1).min(sections_x);
+            let by1 = (y1 + 1).min(sections_y);
+            for y in by0..by1 {
+                for x in bx0..bx1 {
+                    let index = y * sections_x + x;
+                    self.samples[index] = self.sections[index].height;
+                }
+            }
+        }
+        let gravity = config.gravity;
+        let elasticity = config.elasticity;
+        let inertia = config.inertia;
+        let damping = config.damping;
+        let sections_x_i = self.sections_x as i32;
+        let sections_y_i = self.sections_y as i32;
+        let bounds: Vec<_> = work
+            .iter()
+            .map(|&id| {
+                let (x0, y0, x1, y1) = self.chunk_bounds(id as usize);
+                (id, x0, y0, x1, y1)
+            })
+            .collect();
+        let Pixels {
+            samples,
+            sections,
+            hits,
+            next_height,
+            next_velocity,
+            ..
+        } = self;
+        for &(_id, x0, y0, x1, y1) in &bounds {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let sx = x as i32;
+                    let sy = y as i32;
+                    let edge = sx == 0 || sy == 0 || sx + 1 == sections_x_i || sy + 1 == sections_y_i;
+                    if edge {
+                        unit_edge(
+                            samples,
+                            sections,
+                            hits,
+                            next_height,
+                            next_velocity,
+                            sections_x_i,
+                            sections_y_i,
+                            sx,
+                            sy,
+                            gravity,
+                            elasticity,
+                            inertia,
+                            damping,
+                            dt,
+                        );
+                    } else {
+                        let index = y * sections_x + x;
+                        let here = samples[index];
+                        let pull = formules::height_pull(
+                            here,
+                            &[
+                                samples[index - sections_x - 1],
+                                samples[index - sections_x],
+                                samples[index - sections_x + 1],
+                                samples[index - 1],
+                                samples[index + 1],
+                                samples[index + sections_x - 1],
+                                samples[index + sections_x],
+                                samples[index + sections_x + 1],
+                            ],
+                            1.0,
+                        );
+                        let (next_h, next_v) = unit_step(
+                            here,
+                            sections[index].velocity,
+                            pull,
+                            hits[index],
+                            gravity,
+                            elasticity,
+                            inertia,
+                            damping,
+                            dt,
+                        );
+                        next_height[index] = next_h;
+                        next_velocity[index] = next_v;
+                    }
+                }
+            }
+        }
+        for &id in &work {
+            let (x0, y0, x1, y1) = self.chunk_bounds(id as usize);
+            let mut live = false;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let index = y * sections_x + x;
+                    let height = self.next_height[index];
+                    let velocity = self.next_velocity[index];
+                    self.sections[index].height = height;
+                    self.sections[index].velocity = velocity;
+                    self.hits[index] = 0.0;
+                    if height.abs() > REST || velocity.abs() > REST {
+                        live = true;
+                    }
+                }
+            }
+            self.chunk_live[id as usize] = u8::from(live);
+        }
+        let old = std::mem::take(&mut self.awake);
+        for id in old {
+            self.chunk_on[id as usize] = 0;
+        }
+        for &id in &work {
+            if self.chunk_live[id as usize] == 1 {
+                self.wake_chunk(id);
+            }
         }
     }
 
@@ -455,6 +793,38 @@ impl Pixels {
                 self.values[base + 1] = 0.0;
                 self.values[base + 2] = z;
                 self.values[base + 3] = 0.0;
+            }
+        }
+    }
+
+    fn write_dirty(&mut self) {
+        let dirty = std::mem::take(&mut self.dirty);
+        for id in dirty {
+            self.write_chunk(id);
+        }
+    }
+
+    fn write_chunk(&mut self, id: u32) {
+        let (x0, y0, x1, y1) = self.chunk_bounds(id as usize);
+        let side = self.side;
+        let sections_x = self.sections_x as usize;
+        for sy in y0..y1 {
+            for sx in x0..x1 {
+                let section = sy * sections_x + sx;
+                let height = self.sections[section].height;
+                let velocity = self.sections[section].velocity;
+                let px0 = sx as u32 * side;
+                let py0 = sy as u32 * side;
+                let px1 = (px0 + side).min(self.width);
+                let py1 = (py0 + side).min(self.height);
+                for py in py0..py1 {
+                    let row = py as usize * self.width as usize * STRIDE;
+                    for px in px0..px1 {
+                        let base = row + px as usize * STRIDE;
+                        self.values[base + 1] = height;
+                        self.values[base + 3] = velocity;
+                    }
+                }
             }
         }
     }
@@ -654,9 +1024,28 @@ mod tests {
     }
 
     #[test]
+    fn resting_grid_stays_asleep() {
+        let mut pixels = Pixels::new(70, 40);
+        assert!(!pixels.step(1.0 / 60.0, &config()));
+        assert_eq!(height_at(&pixels, 10, 10), 0.0);
+    }
+
+    #[test]
+    fn wave_crosses_into_the_next_chunk_only() {
+        let mut pixels = Pixels::new(160, 128);
+        pixels.click(&[31], 1.0);
+        let dt = 1.0 / 60.0;
+        pixels.step(dt, &config());
+        pixels.step(dt, &config());
+        assert!(height_at(&pixels, 32, 0) > 0.0);
+        assert_eq!(height_at(&pixels, 159, 0), 0.0);
+    }
+
+    #[test]
     fn flat_section_falls_toward_zero() {
         let mut pixels = Pixels::new(section_side(), section_side());
         pixels.sections[0].height = 1.0;
+        pixels.wake_section(0);
         pixels.step(1.0 / 60.0, &config());
         let height = pixels.sections[0].height;
         assert!(height < 1.0);
