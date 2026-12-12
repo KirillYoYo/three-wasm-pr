@@ -29,13 +29,13 @@ export async function runTransferDemo(): Promise<TransferDemo> {
     throw new Error('wasm engine is not ready')
   }
 
-  // 1. f32 goes across as a number.
+
   const lerpValue = lerp(0, 10, 0.25)
 
-  // 2. Float32Array is copied in and a new Float32Array is copied out.
+
   const scaled = Array.from(scale_array(new Float32Array([1, 2, 3]), 2))
 
-  // 3. Vector3 is a Rust object. `add` returns another object; both need `free()`.
+
   const left = new Vector3(3, 4, 0)
   const right = new Vector3(1, 2, 3)
   const offset = new Vector3(4, 5, 6)
@@ -47,7 +47,7 @@ export async function runTransferDemo(): Promise<TransferDemo> {
   right.free()
   left.free()
 
-  // 4. Shared memory: JS writes the bytes, Rust reads the same bytes, then the reverse.
+
   const shared = new SharedF32(4)
   const view = sharedF32View(wasm.memory, shared)
   view.set([1, 2, 3, 4])
