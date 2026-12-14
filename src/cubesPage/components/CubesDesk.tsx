@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useRef, useState, type CSSProperties} from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
     forceSimulation,
     forceManyBody,
@@ -9,11 +9,12 @@ import {
     type ForceManyBody,
 } from 'd3-force';
 import CubeGlowOverlay from './CubeGlowOverlay';
+import CubeMenu from './CubeMenu';
+import Cube from './Cube';
+import { useAttachedCubes } from './useAttachedCubes';
 import {
     DESK_SIZE,
     CLICK_THRESHOLD,
-    MAGNET_RANGE,
-    ATTACH_EPS,
     LINK_STRENGTH,
     DRAG_ALPHA_START,
     DRAG_ALPHA_TARGET,
@@ -21,21 +22,14 @@ import {
     EXPLODE_ALPHA_DECAY,
     NORMAL_ALPHA_DECAY,
     INITIAL_CUBES,
-    PALETTE,
 } from './consts';
-import {
-    clamp,
-    centerOf,
-    dist,
-    contactDist,
-    forceBounds,
-} from './helpers';
+import { clamp, centerOf, contactDist, forceBounds } from './helpers';
 import type {
     CubeData,
     D3Node,
     LinkDatum,
-    AttachedCube,
-    DragInfo, Emitter,
+    DragInfo,
+    Emitter,
 } from './types';
 import './CubesDesk.css';
 
@@ -53,103 +47,29 @@ const CubesDesk: React.FC = () => {
     const linkForceRef = useRef<ForceLink<D3Node, LinkDatum> | null>(null);
     const chargeForceRef = useRef<ForceManyBody<D3Node> | null>(null);
     const explodingRef = useRef(false);
-
-    const attachedRef = useRef<Map<string, AttachedCube>>(new Map());
     const draggedIdRef = useRef<string | null>(null);
     const intensityRef = useRef(0);
 
-    // притягивание кубов
-    const updateMagnetLinks = useCallback(() => {
-        const linkForce = linkForceRef.current;
-        if (!linkForce) return;
-
-        const draggedId = draggedIdRef.current;
-        const dragged = draggedId
-            ? nodesRef.current.find((n) => n.id === draggedId)
-            : undefined;
-        if (!dragged) {
-            linkForce.links([]);
-            return;
-        }
-
-        const {x: ax, y: ay} = centerOf(dragged);
-        const links: LinkDatum[] = [];
-
-        for (const n of nodesRef.current) {
-            if (n.id === draggedId) continue;
-            if (attachedRef.current.has(n.id)) continue;
-            const {x: bx, y: by} = centerOf(n);
-            if (dist(ax, ay, bx, by) < contactDist(n, dragged) + MAGNET_RANGE) {
-                links.push({source: dragged, target: n});
-            }
-        }
-        linkForce.links(links);
-    }, []);
-
-
-    // прилипание куба
-    const tryAttach = useCallback((dragged: D3Node) => {
-        const {x: ax, y: ay} = centerOf(dragged);
-        for (const b of nodesRef.current) {
-            if (b.id === dragged.id) continue;
-            if (attachedRef.current.has(b.id)) continue;
-            const {x: bx, y: by} = centerOf(b);
-            if (dist(ax, ay, bx, by) <= contactDist(b, dragged) + ATTACH_EPS) {
-                attachedRef.current.set(b.id, {
-                    dx: bx - ax,
-                    dy: by - ay,
-                    size: b.size,
-                });
-            }
-        }
-    }, []);
-
-    // убрать прилипший куб
-    const excludeAttached = useCallback(() => {
-        if (attachedRef.current.size === 0) return;
-        const remaining = nodesRef.current.filter((n) => !attachedRef.current.has(n.id));
-        if (remaining.length === nodesRef.current.length) return;
-        nodesRef.current = remaining;
-        simRef.current?.nodes(remaining);
-    }, []);
-
-    // вернуть прилипший куб (для "разьеденить")
-    const restoreAttached = useCallback(() => {
-        if (attachedRef.current.size === 0) return;
-        const draggedId = draggedIdRef.current;
-        const dragged = draggedId
-            ? nodesRef.current.find((n) => n.id === draggedId)
-            : undefined;
-        if (!dragged) return;
-
-        const {x: ax, y: ay} = centerOf(dragged);
-        const extras: D3Node[] = [];
-        for (const [id, off] of attachedRef.current) {
-            extras.push({
-                id,
-                size: off.size,
-                x: ax + off.dx,
-                y: ay + off.dy,
-                vx: 0,
-                vy: 0,
-            });
-        }
-        const newNodes = [...nodesRef.current, ...extras];
-        nodesRef.current = newNodes;
-        simRef.current?.nodes(newNodes);
-    }, []);
+    const {
+        attachedRef,
+        updateMagnetLinks,
+        tryAttach,
+        excludeAttached,
+        restoreAttached,
+        clearD3Locks,
+    } = useAttachedCubes({ nodesRef, simRef, linkForceRef, draggedIdRef });
 
     const syncCubes = useCallback((dragged: D3Node | undefined) => {
         setCubes((prev) =>
             prev.map((c) => {
                 const node = nodesRef.current.find((n) => n.id === c.id);
                 if (node) {
-                    const {x, y} = centerOf(node);
-                    return {...c, x: x - c.size / 2, y: y - c.size / 2};
+                    const { x, y } = centerOf(node);
+                    return { ...c, x: x - c.size / 2, y: y - c.size / 2 };
                 }
                 const off = attachedRef.current.get(c.id);
                 if (off && dragged) {
-                    const {x: ax, y: ay} = centerOf(dragged);
+                    const { x: ax, y: ay } = centerOf(dragged);
                     return {
                         ...c,
                         x: ax + off.dx - c.size / 2,
@@ -159,29 +79,19 @@ const CubesDesk: React.FC = () => {
                 return c;
             }),
         );
-    }, []);
-
-    // выключить прилипание, включить физику d3
-    const clearD3Locks = useCallback(() => {
-        linkForceRef.current?.links([]);
-        for (const n of nodesRef.current) {
-            n.fx = null;
-            n.fy = null;
-        }
-    }, []);
+    }, [attachedRef]);
 
     const beginDrag = useCallback((cube: CubeData, ev: React.PointerEvent) => {
         const node = nodesRef.current.find((n) => n.id === cube.id);
         if (!node) return;
 
-        const {x, y} = centerOf(node);
+        const { x, y } = centerOf(node);
         node.fx = x;
         node.fy = y;
 
         attachedRef.current.clear();
         draggedIdRef.current = cube.id;
         intensityRef.current = 0;
-
 
         // старт симуляции
         simRef.current
@@ -195,7 +105,7 @@ const CubesDesk: React.FC = () => {
             moved: false,
         };
         setDragId(cube.id);
-    }, []);
+    }, [attachedRef]);
 
     const moveDragged = useCallback(
         (node: D3Node, ev: PointerEvent, rect: DOMRect) => {
@@ -212,8 +122,7 @@ const CubesDesk: React.FC = () => {
         draggedIdRef.current = null;
         clearD3Locks();
         simRef.current?.alphaTarget(0);
-    }, [restoreAttached, clearD3Locks]);
-
+    }, [restoreAttached, attachedRef, clearD3Locks]);
 
     // init еффект
     useEffect(() => {
@@ -277,7 +186,7 @@ const CubesDesk: React.FC = () => {
         };
     }, [tryAttach, updateMagnetLinks, excludeAttached, syncCubes]);
 
-    // начало драга
+    // начало драга еффект
     useEffect(() => {
         if (!dragId) return;
         const info = dragInfoRef.current;
@@ -355,14 +264,15 @@ const CubesDesk: React.FC = () => {
         setExploding(true);
         charge.strength(EXPLODE_STRENGTH);
         sim.alphaDecay(EXPLODE_ALPHA_DECAY).alpha(1).alphaTarget(0).restart();
-    }, [cubes.length, dragId, restoreAttached, clearD3Locks]);
+    }, [cubes.length, dragId, restoreAttached, attachedRef, clearD3Locks]);
 
     const selectedCube = cubes.find((c) => c.id === selectedId);
     const setSelectedColor = (color: string) => {
         if (!selectedId) return;
-        setCubes((prev) => prev.map((c) => (c.id === selectedId ? {...c, color} : c)));
+        setCubes((prev) => prev.map((c) => (c.id === selectedId ? { ...c, color } : c)));
     };
 
+    // данные для шейдера
     const getEmitters = useCallback((): Emitter[] => {
         if (explodingRef.current) {
             const alpha = simRef.current?.alpha() ?? 0;
@@ -389,28 +299,16 @@ const CubesDesk: React.FC = () => {
     return (
         <>
             <div ref={deskRef} className="cubes-desk" onPointerDown={handleDeskPointerDown}>
-                <CubeGlowOverlay width={DESK_SIZE} height={DESK_SIZE} getEmitters={getEmitters}/>
-                {cubes.map((cube) => {
-                    const isDragging = dragId === cube.id;
-                    const isSelected = selectedId === cube.id;
-                    const style: CSSProperties = {
-                        left: cube.x,
-                        top: cube.y,
-                        width: cube.size,
-                        height: cube.size,
-                        backgroundColor: cube.color,
-                        zIndex: isDragging ? 100 : isSelected ? 50 : 1,
-                    };
-                    return (
-                        <div
-                            key={cube.id}
-                            className={`cube${isDragging ? ' cube--dragging' : ''}`}
-                            data-selected={isSelected || undefined}
-                            style={style}
-                            onPointerDown={(e) => handleCubePointerDown(e, cube)}
-                        />
-                    );
-                })}
+                <CubeGlowOverlay width={DESK_SIZE} height={DESK_SIZE} getEmitters={getEmitters} />
+                {cubes.map((cube) => (
+                    <Cube
+                        key={cube.id}
+                        cube={cube}
+                        dragging={dragId === cube.id}
+                        selected={selectedId === cube.id}
+                        onPointerDown={(e) => handleCubePointerDown(e, cube)}
+                    />
+                ))}
             </div>
 
             <button
@@ -423,58 +321,11 @@ const CubesDesk: React.FC = () => {
             </button>
 
             {selectedCube && (
-                <div className="cube-menu">
-                    <div className="cube-menu__header">
-                        <div>
-                            Куб <code>{selectedCube.id}</code>
-                        </div>
-                        <button
-                            type="button"
-                            className="cube-menu__close"
-                            onClick={() => setSelectedId(null)}
-                            aria-label="Закрыть"
-                        >
-                            ×
-                        </button>
-                    </div>
-
-                    <div className="cube-menu__section">Цвет</div>
-
-                    <div className="cube-menu__palette">
-                        {PALETTE.map((c) => (
-                            <button
-                                key={c}
-                                type="button"
-                                className={
-                                    'cube-menu__swatch' +
-                                    (c.toLowerCase() === selectedCube.color.toLowerCase()
-                                        ? ' cube-menu__swatch--active'
-                                        : '')
-                                }
-                                style={{backgroundColor: c}}
-                                onClick={() => setSelectedColor(c)}
-                                aria-label={`Цвет ${c}`}
-                            />
-                        ))}
-                    </div>
-
-                    <label className="cube-menu__custom">
-                        <span>Свой цвет</span>
-                        <input
-                            type="color"
-                            value={selectedCube.color}
-                            onChange={(e) => setSelectedColor(e.target.value)}
-                        />
-                    </label>
-
-                    <div className="cube-menu__preview">
-                        <div
-                            className="cube-menu__preview-swatch"
-                            style={{backgroundColor: selectedCube.color}}
-                        />
-                        <code>{selectedCube.color}</code>
-                    </div>
-                </div>
+                <CubeMenu
+                    cube={selectedCube}
+                    onColorChange={setSelectedColor}
+                    onClose={() => setSelectedId(null)}
+                />
             )}
         </>
     );
